@@ -118,6 +118,8 @@ enum {
 
 static int gps_nmea_end_tag = 0;
 
+static speed_t g_baud;
+
 /*****************************************************************/
 /*****************************************************************/
 /*****                                                       *****/
@@ -1105,7 +1107,7 @@ auto_reduce_sv_freq2(const NmeaReader *r)
                 return;
         }
 
-        if (TTY_BAUD > B9600) {
+        if (g_baud > B9600) {
                 DBG("High speed baudrate, no need to reduce sv freq.");
                 return;
         }
@@ -1312,7 +1314,7 @@ gps_state_start(GpsState*  s)
                     __FUNCTION__, ret, strerror(errno));
 
         // Try Boost baudrate
-        try_boost_gnsstty(s->fd, TTY_BAUD);
+        try_boost_gnsstty(s->fd, g_baud);
 
         if (REDUCE_SV_FREQ == 1)
                 reduce_sv_freq();
@@ -1561,28 +1563,82 @@ static GnssSystemInfo si;
 static void
 gps_state_init(GpsState*  state)
 {
+        //ODROID
+        char node_prop[PROPERTY_VALUE_MAX];
+        char baud_prop[PROPERTY_VALUE_MAX];
+
         state->control[0] = -1;
         state->control[1] = -1;
         state->fd         = -1;
         state->epoll_fd   = -1;
 
-        DBG("Try open gps hardware:  %s", GPS_CHANNEL_NAME);
-        //state->fd = open(GPS_CHANNEL_NAME, O_RDONLY | O_NONBLOCK | O_NOCTTY);
-        state->fd = open(GPS_CHANNEL_NAME, O_RDWR | O_NONBLOCK | O_NOCTTY);
+        memset(node_prop, '\0', PROPERTY_VALUE_MAX);
+        property_get("persist.vendor.gps.node", node_prop, "ttyACM");
+        ALOGI("persist.vendor.gps.node = %s", node_prop);
+
+        int i = 0;
+        char buf[64];
+        char path[64] = "/dev/";
+        FILE *fp = NULL;
+        strcat(path, node_prop);
+        strcat(path, "%d");
+        sprintf(buf, path, i);
+        do {
+            ALOGI("Try to open %s for GPS.", buf);
+            state->fd = open(buf, O_RDWR | O_NONBLOCK | O_NOCTTY);
+            if (state->fd > 0)
+                break;
+            else
+                ALOGE("Open failed (%s)", strerror(errno));
+            i++;
+            close(state->fd);
+            state->fd = -1;
+            usleep(50 * 1000);
+        } while (i < 10);
+
+        DBG("Try open gps hardware:  %s", buf);
 
         if (state->fd < 0) {
-                ERR("no gps hardware detected: %s:%d, %s", GPS_CHANNEL_NAME, state->fd, strerror(errno));
+                ERR("no gps hardware detected: %s:%d, %s", buf, state->fd, strerror(errno));
                 return;
+        }
+
+        speed_t g_baud = B9600;
+        // Disable echo on serial lines
+        if ( isatty( state->fd ) ) {
+            property_get("ro.kernel.android.gps.speed", baud_prop, "9600");
+            if (strcmp(baud_prop, "4800") == 0) {
+                ALOGE("Setting gps baud rate to 4800");
+                g_baud = B4800;
+            } else if (strcmp(baud_prop, "9600") == 0) {
+                ALOGE("Setting gps baud rate to 9600");
+                g_baud = B9600;
+            } else if (strcmp(baud_prop, "19200") == 0) {
+                ALOGE("Setting gps baud rate to 19200");
+                g_baud = B19200;
+            } else if (strcmp(baud_prop, "38400") == 0) {
+                ALOGE("Setting gps baud rate to 38400");
+                g_baud = B38400;
+            } else if (strcmp(baud_prop, "57600") == 0) {
+                ALOGE("Setting gps baud rate to 57600");
+                g_baud = B57600;
+            } else if (strcmp(baud_prop, "115200") == 0) {
+                ALOGE("Setting gps baud rate to 115200");
+                g_baud = B115200;
+            } else {
+                ALOGE("GPS baud rate unknown: '%s', set default rate to 9600", baud_prop);
+                g_baud = B9600;
+            }
         }
 
         struct termios cfg;
         tcgetattr(state->fd, &cfg);
         cfmakeraw(&cfg);
-        cfsetispeed(&cfg, TTY_BAUD);
-        cfsetospeed(&cfg, TTY_BAUD);
+        cfsetispeed(&cfg, g_baud);
+        cfsetospeed(&cfg, g_baud);
         tcsetattr(state->fd, TCSANOW, &cfg);
 
-        DBG("Open gps hardware succeed: %s, gps_fd=%d", GPS_CHANNEL_NAME, state->fd);
+        DBG("Open gps hardware succeed: %s, gps_fd=%d", buf, state->fd);
 
         //int epoll_fd   = epoll_create(2);
         int epoll_fd   = epoll_create1(0);
@@ -1600,7 +1656,7 @@ gps_state_init(GpsState*  state)
         }
 
         DBG("gps state initialized, the thread is %d", (int)state->thread);
-        DBG("TTY_BOOST=%d, REDUCE_SV_FREQ=%d.", TTY_BAUD, REDUCE_SV_FREQ);
+        DBG("TTY_BOOST=%d, REDUCE_SV_FREQ=%d.", g_baud, REDUCE_SV_FREQ);
 
         // Make GetGnssHardwareModelName available
         si.size = sizeof(si);
